@@ -15,7 +15,13 @@ internal static class StockAllocation
 {
     internal static int[] Allocate(
         IReadOnlyList<int> targets,
-        IReadOnlyList<bool[]> eligibleItems)
+        IReadOnlyList<bool[]> eligibleItems) =>
+        Allocate(targets, eligibleItems, out _);
+
+    internal static int[] Allocate(
+        IReadOnlyList<int> targets,
+        IReadOnlyList<bool[]> eligibleItems,
+        out int[] owners)
     {
         if (targets.Count != eligibleItems.Count)
             throw new ArgumentException("Each stock rule needs an eligibility row.");
@@ -26,45 +32,58 @@ internal static class StockAllocation
                 throw new ArgumentException("Invalid stock-allocation input.");
         }
 
-        var owners = new int[itemCount];
-        for (int item = 0; item < itemCount; item++)
-            owners[item] = -1;
-
-        for (int rule = 0; rule < targets.Count; rule++)
-        {
-            for (int unit = 0; unit < targets[rule]; unit++)
-            {
-                if (!TryAssign(rule, eligibleItems, owners, new bool[itemCount]))
-                    break;
-            }
-        }
-
         var counts = new int[targets.Count];
-        foreach (int owner in owners)
-            if (owner >= 0)
-                counts[owner]++;
-        return counts;
-    }
-
-    private static bool TryAssign(
-        int rule,
-        IReadOnlyList<bool[]> eligibleItems,
-        int[] owners,
-        bool[] visited)
-    {
-        for (int item = 0; item < owners.Length; item++)
+        owners = new int[itemCount];
+        if (itemCount == 0) return counts;
+        Array.Fill(owners, -1);
+        var queue = new int[targets.Count];
+        var reached = new int[targets.Count];
+        var viaItem = new int[targets.Count];
+        var parent = new int[targets.Count];
+        int assigned = 0;
+        int search = 0;
+        for (int rule = 0; rule < targets.Count && assigned < itemCount; rule++)
         {
-            if (visited[item] || owners[item] == rule || !eligibleItems[rule][item])
-                continue;
-            visited[item] = true;
-            int previousOwner = owners[item];
-            if (previousOwner < 0 ||
-                TryAssign(previousOwner, eligibleItems, owners, visited))
+            while (counts[rule] < targets[rule] && assigned < itemCount)
             {
-                owners[item] = rule;
-                return true;
+                // Each rule is visited once per search, even when it owns
+                // many identical items. Walk back only after finding a free
+                // item, so failed searches never disturb earlier assignments.
+                queue[0] = rule;
+                reached[rule] = ++search;
+                int tail = 1;
+                bool found = false;
+                for (int head = 0; head < tail && !found; head++)
+                {
+                    int current = queue[head];
+                    var row = eligibleItems[current];
+                    for (int item = 0; item < itemCount; item++)
+                    {
+                        if (!row[item]) continue;
+                        int owner = owners[item];
+                        if (owner < 0)
+                        {
+                            owners[item] = current;
+                            while (current != rule)
+                            {
+                                owners[viaItem[current]] = parent[current];
+                                current = parent[current];
+                            }
+                            found = true;
+                            break;
+                        }
+                        if (reached[owner] == search) continue;
+                        reached[owner] = search;
+                        viaItem[owner] = item;
+                        parent[owner] = current;
+                        queue[tail++] = owner;
+                    }
+                }
+                if (!found) break;
+                counts[rule]++;
+                assigned++;
             }
         }
-        return false;
+        return counts;
     }
 }

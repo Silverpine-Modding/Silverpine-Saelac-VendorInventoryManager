@@ -1,4 +1,19 @@
-# Vendor Inventory Manager 1.4.3
+# Vendor Inventory Manager 1.4.4
+
+- Fixed mixed-quality minimums, competing unique selections, and automatic
+  exclusions that could leave native random draws without a candidate.
+- Isolated unsaved editor changes from live stock. Failed reloads retain the
+  last working rules, and saves replace the configuration atomically.
+- Cached item groups, vendor rules, and pack choices. Restocking now indexes
+  templates once per batch and uses iterative allocation without recursion.
+- Fixed the quantity decrement button, stale numeric fields, and GUI state
+  restoration. Existing version 4 packs require no changes.
+
+Close the game, replace the DLL and README in
+`BepInEx/plugins/VendorInventoryManager/`, and restart. Keep your existing
+configuration and the shared Modding Tools installation.
+
+## Previous release: Vendor Inventory Manager 1.4.3
 
 ## Changes
 

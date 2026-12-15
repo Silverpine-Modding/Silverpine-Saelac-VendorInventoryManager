@@ -21,15 +21,31 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     private static VendorInventoryEditorUI? instance;
 
     private readonly List<VendorDescriptor> vendors = new();
+    private VendorDescriptor[] baseVendors = Array.Empty<VendorDescriptor>();
+    private VendorDescriptor[] customVendors = Array.Empty<VendorDescriptor>();
+    private VendorStockRule? displayedRule;
+    private VendorStockEntry[] entries = Array.Empty<VendorStockEntry>();
+    private string[] exclusions = Array.Empty<string>();
+    private VendorRandomStockRule[] randomPools = Array.Empty<VendorRandomStockRule>();
+    private bool refreshRows = true;
     private readonly List<ItemBrowserEntry> browserItems = new();
+    private readonly Dictionary<string, ItemBrowserEntry> browserByName = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> fixedNames = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> excludedNames = new(StringComparer.OrdinalIgnoreCase);
+    private VendorDescriptor? browserVendor;
+    private string[] sourceChoices = Array.Empty<string>();
+    private int libraryCount;
+    private int matchCount;
+    private int baseCount;
+    private BrowserGroup[] baseCategories = Array.Empty<BrowserGroup>();
+    private BrowserGroup[] customPacks = Array.Empty<BrowserGroup>();
     private readonly HashSet<string> expandedSources =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> expandedCategories =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> expandedPacks =
         new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, string> quantityText =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<VendorStockEntry, string> quantityText = new();
     private readonly Dictionary<string, string> randomFieldText =
         new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> collapsedRandomPools =
@@ -59,7 +75,6 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     private Vector2 browserScroll;
     private float nextVendorPoll;
     private bool open;
-    private bool dirty;
     private bool fixedStockExpanded = true;
     private bool exclusionsExpanded = true;
     private bool randomPoolsExpanded = true;
@@ -72,6 +87,14 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         internal string PackId = "";
         internal int Value;
         internal bool IsCustom;
+        internal bool SupportsQuality;
+    }
+
+    private sealed class BrowserGroup
+    {
+        internal string Key = "";
+        internal ItemBrowserEntry[] Items = Array.Empty<ItemBrowserEntry>();
+        internal BrowserGroup[] Categories = Array.Empty<BrowserGroup>();
     }
 
     internal static void Open(ModToolSession session)
@@ -90,7 +113,8 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         instance.open = true;
         instance.search = "";
         instance.status = "";
-        instance.dirty = false;
+        instance.refreshRows = true;
+        instance.stockScroll = instance.browserScroll = Vector2.zero;
         instance.deletePackConfirmationId = "";
         instance.quantityText.Clear();
         instance.randomFieldText.Clear();
@@ -99,6 +123,8 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         instance.EnsureSelectedPack();
         instance.RefreshItems();
         instance.RefreshVendors(report: true);
+        if (VendorStockStore.LoadError != null)
+            instance.status = "Repair vendor-stock.json and reload: " + VendorStockStore.LoadError;
         instance.nextVendorPoll =
             Time.unscaledTime + PollIntervalSeconds;
     }
@@ -143,14 +169,13 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         if (!open)
             return;
 
+        using ModGuiScope scope = ModGui.BeginScaled(DesignWidth, DesignHeight);
         GUI.enabled = true;
+        GUI.contentColor = Color.white;
         GUI.color = Color.white;
         GUI.backgroundColor = Color.white;
         GUI.depth = -1000;
 
-        using ModGuiScope scope = ModGui.BeginScaled(
-            DesignWidth,
-            DesignHeight);
         Color old = GUI.color;
         GUI.color = new Color(0.045f, 0.065f, 0.08f, 0.995f);
         GUI.DrawTexture(
@@ -183,7 +208,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             GUILayout.Width(340));
         GUILayout.Label(
             "Additive minimum stock for base and vendor-flagged custom NPCs");
-        if (dirty)
+        if (VendorStockStore.Dirty)
         {
             Color old = GUI.color;
             GUI.color = new Color(1f, 0.78f, 0.32f);
@@ -191,7 +216,10 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             GUI.color = old;
         }
         if (GUILayout.Button("Poll Vendors", GUILayout.Width(120)))
+        {
+            RefreshItems();
             RefreshVendors(report: true);
+        }
         if (GUILayout.Button("Reload", GUILayout.Width(95)))
             Reload();
         if (GUILayout.Button("Save + Apply", GUILayout.Width(135)))
@@ -286,7 +314,6 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
     private void EnsureSelectedPack()
     {
-        VendorStockStore.Normalize();
         VendorStockPack pack =
             VendorStockStore.FindPack(selectedPackId) ??
             VendorStockStore.Document.packs[0];
@@ -316,22 +343,18 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             "contains RoutineArgument_BeVendor.");
 
         vendorScroll = GUILayout.BeginScrollView(vendorScroll);
-        DrawVendorGroup(
-            "Base game",
-            vendors.Where(candidate => !candidate.IsCustom));
+        DrawVendorGroup("Base game", baseVendors);
         GUILayout.Space(8);
-        DrawVendorGroup(
-            "Custom vendor routines",
-            vendors.Where(candidate => candidate.IsCustom));
+        DrawVendorGroup("Custom vendor routines", customVendors);
         GUILayout.EndScrollView();
         GUILayout.EndVertical();
     }
 
     private void DrawVendorGroup(
         string title,
-        IEnumerable<VendorDescriptor> source)
+        VendorDescriptor[] entries)
     {
-        VendorDescriptor[] entries = source.ToArray();
+        var pack = SelectedPack;
         GUILayout.Label($"{title} ({entries.Length})");
         if (entries.Length == 0)
         {
@@ -344,9 +367,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             bool selected = vendor.Id.Equals(
                 selectedVendorId,
                 StringComparison.OrdinalIgnoreCase);
-            VendorStockRule? rule = VendorStockStore.Find(
-                SelectedPack,
-                vendor.Id);
+            VendorStockRule? rule = VendorStockStore.Find(pack, vendor.Id);
             int count = (rule?.items.Count ?? 0) +
                         (rule?.automaticStockExclusions.Count ?? 0) +
                         (rule?.randomPools.Count ?? 0);
@@ -361,6 +382,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
                     $"{state} {vendor.Name}  [{count}]"))
             {
                 selectedVendorId = vendor.Id;
+                stockScroll = Vector2.zero;
                 quantityText.Clear();
                 randomFieldText.Clear();
                 collapsedRandomPools.Clear();
@@ -401,12 +423,8 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         VendorStockRule? rule = VendorStockStore.Find(
             SelectedPack,
             vendor.Id);
-        VendorStockEntry[] entries = rule?.items.ToArray() ??
-                                     Array.Empty<VendorStockEntry>();
-        string[] exclusions = rule?.automaticStockExclusions.ToArray() ??
-                              Array.Empty<string>();
-        VendorRandomStockRule[] randomPools = rule?.randomPools.ToArray() ??
-                                               Array.Empty<VendorRandomStockRule>();
+        RefreshRows(rule);
+
         stockScroll = GUILayout.BeginScrollView(stockScroll);
 
         if (DrawFoldout(
@@ -416,7 +434,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             if (entries.Length == 0)
                 GUILayout.Label("Add fixed items from the item tree.");
             foreach (VendorStockEntry entry in entries)
-                DrawStockEntry(vendor, rule!, entry);
+                DrawStockEntry(rule!, entry);
         }
 
         GUILayout.Space(6);
@@ -479,37 +497,32 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     }
 
     private void DrawStockEntry(
-        VendorDescriptor vendor,
         VendorStockRule rule,
         VendorStockEntry entry)
     {
         GUILayout.BeginVertical(GUI.skin.box);
         GUILayout.BeginHorizontal();
         GUILayout.Label(entry.itemName, GUILayout.MinWidth(210));
-        Item? template = ItemLibrary.Items.FirstOrDefault(item =>
-            item != null &&
-            item.name.Equals(
-                entry.itemName,
-                StringComparison.OrdinalIgnoreCase));
+        browserByName.TryGetValue(entry.itemName, out var template);
+
         GUILayout.Label(
             template == null
                 ? "Missing item"
-                : $"{template.itemCategory} · {template.value}g",
+                : $"{template.Category} · {template.Value}g",
             GUILayout.Width(155));
 
         if (GUILayout.Button("−", GUILayout.Width(34)))
         {
             entry.quantity = Mathf.Max(1, entry.quantity - 1);
+            quantityText[entry] = entry.quantity.ToString(CultureInfo.InvariantCulture);
             SetDirty();
         }
 
-        string key = SelectedPack.id + "|" + vendor.Id + "|" +
-                     entry.itemName;
-        if (!quantityText.TryGetValue(key, out string text))
+        if (!quantityText.TryGetValue(entry, out var text))
             text = entry.quantity.ToString(CultureInfo.InvariantCulture);
         string next = GUILayout.TextField(text, GUILayout.Width(48));
-        quantityText[key] = next;
-        if (int.TryParse(
+        quantityText[entry] = next;
+        if (next != text && int.TryParse(
                 next,
                 NumberStyles.Integer,
                 CultureInfo.InvariantCulture,
@@ -526,22 +539,20 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         if (GUILayout.Button("+", GUILayout.Width(34)))
         {
             entry.quantity = Mathf.Min(99, entry.quantity + 1);
-            quantityText[key] =
+            quantityText[entry] =
                 entry.quantity.ToString(CultureInfo.InvariantCulture);
             SetDirty();
         }
         if (GUILayout.Button("Remove", GUILayout.Width(82)))
         {
             rule.items.Remove(entry);
-            quantityText.Remove(key);
+            quantityText.Remove(entry);
             RemoveRuleIfEmpty(rule);
             SetDirty();
         }
         GUILayout.EndHorizontal();
 
-        bool supportsQuality = template != null &&
-                               template.TryGetItemComponent<
-                                   IQualityItemComponent>(out _);
+        bool supportsQuality = template?.SupportsQuality == true;
         if (supportsQuality)
         {
             entry.quality = DrawCompactChoice(
@@ -791,9 +802,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         string[] choices,
         float width)
     {
-        int index = Array.FindIndex(choices, value => value.Equals(
-            current,
-            StringComparison.OrdinalIgnoreCase));
+        int index = Array.IndexOf(choices, current);
         if (index < 0)
             index = 0;
 
@@ -818,7 +827,6 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         string current,
         float width)
     {
-        string[] choices = GetRandomSourceChoices(current);
         bool expanded = openRandomSourceDropdown.Equals(
             poolKey,
             StringComparison.OrdinalIgnoreCase);
@@ -833,7 +841,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         if (expanded)
         {
             GUILayout.BeginVertical(GUI.skin.box);
-            foreach (string choice in choices)
+            foreach (string choice in GetRandomSourceChoices(current))
             {
                 bool selected = choice.Equals(
                     current,
@@ -859,17 +867,10 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
     private string[] GetRandomSourceChoices(string current)
     {
-        var choices = new List<string>(RandomSources);
-        choices.AddRange(browserItems
-            .Where(item => item.IsCustom &&
-                           !string.IsNullOrWhiteSpace(item.PackId))
-            .Select(item => "Pack:" + item.PackId)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(value => value, StringComparer.OrdinalIgnoreCase));
         if (current.StartsWith("Pack:", StringComparison.OrdinalIgnoreCase) &&
-            !choices.Contains(current, StringComparer.OrdinalIgnoreCase))
-            choices.Add(current);
-        return choices.ToArray();
+            !sourceChoices.Contains(current, StringComparer.OrdinalIgnoreCase))
+            return sourceChoices.Append(current).ToArray();
+        return sourceChoices;
     }
 
     private static string FormatRandomSource(string source)
@@ -896,28 +897,28 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     {
         GUILayout.BeginVertical(GUILayout.Width(width));
         GUILayout.Label(label);
-        if (!randomFieldText.TryGetValue(key, out string text))
+        if (!randomFieldText.TryGetValue(key, out var text))
             text = current?.ToString(CultureInfo.InvariantCulture) ?? "";
         string next = GUILayout.TextField(text);
         randomFieldText[key] = next;
-        int? parsed = null;
-        bool valid = string.IsNullOrWhiteSpace(next) ||
-                     (int.TryParse(
-                          next,
-                          NumberStyles.Integer,
-                          CultureInfo.InvariantCulture,
-                          out int value) &&
-                      value >= 0);
-        if (valid)
+        if (next != text)
         {
-            if (!string.IsNullOrWhiteSpace(next))
-                parsed = int.Parse(next, CultureInfo.InvariantCulture);
-            if (parsed != current)
+            if (string.IsNullOrWhiteSpace(next))
             {
-                setter(parsed);
+                if (current.HasValue)
+                {
+                    setter(null);
+                    SetDirty();
+                }
+            }
+            else if (int.TryParse(next, NumberStyles.Integer, CultureInfo.InvariantCulture,
+                         out int value) && value >= 0 && value != current)
+            {
+                setter(value);
                 SetDirty();
             }
         }
+
         GUILayout.EndVertical();
     }
 
@@ -932,11 +933,11 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     {
         GUILayout.BeginVertical(GUILayout.Width(width));
         GUILayout.Label(label);
-        if (!randomFieldText.TryGetValue(key, out string text))
+        if (!randomFieldText.TryGetValue(key, out var text))
             text = current.ToString(CultureInfo.InvariantCulture);
         string next = GUILayout.TextField(text);
         randomFieldText[key] = next;
-        if (int.TryParse(
+        if (next != text && int.TryParse(
                 next,
                 NumberStyles.Integer,
                 CultureInfo.InvariantCulture,
@@ -963,11 +964,11 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     {
         GUILayout.BeginVertical(GUILayout.Width(width));
         GUILayout.Label(label);
-        if (!randomFieldText.TryGetValue(key, out string text))
-            text = current.ToString("0.##", CultureInfo.InvariantCulture);
+        if (!randomFieldText.TryGetValue(key, out var text))
+            text = current.ToString("R", CultureInfo.InvariantCulture);
         string next = GUILayout.TextField(text);
         randomFieldText[key] = next;
-        if (float.TryParse(
+        if (next != text && float.TryParse(
                 next,
                 NumberStyles.Float,
                 CultureInfo.InvariantCulture,
@@ -976,7 +977,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             !float.IsInfinity(parsed))
         {
             float clamped = Mathf.Clamp(parsed, minimum, maximum);
-            if (!Mathf.Approximately(clamped, current))
+            if (clamped != current)
             {
                 setter(clamped);
                 SetDirty();
@@ -989,7 +990,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     {
         foreach (string key in randomFieldText.Keys
                      .Where(key => key.StartsWith(
-                         prefix,
+                         prefix + "|",
                          StringComparison.OrdinalIgnoreCase))
                      .ToArray())
             randomFieldText.Remove(key);
@@ -1001,6 +1002,22 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             rule.automaticStockExclusions.Count == 0 &&
             rule.randomPools.Count == 0)
             SelectedPack.vendors.Remove(rule);
+    }
+
+    // Snapshot only when the selected rule changes. Buttons may remove a row
+    // while IMGUI is enumerating it; the next draw then uses a fresh snapshot.
+    private void RefreshRows(VendorStockRule? rule)
+    {
+        if (!refreshRows && ReferenceEquals(displayedRule, rule)) return;
+        entries = rule?.items.ToArray() ?? Array.Empty<VendorStockEntry>();
+        exclusions = rule?.automaticStockExclusions.ToArray() ?? Array.Empty<string>();
+        randomPools = rule?.randomPools.ToArray() ?? Array.Empty<VendorRandomStockRule>();
+        fixedNames.Clear();
+        excludedNames.Clear();
+        foreach (var entry in entries) fixedNames.Add(entry.itemName);
+        excludedNames.UnionWith(exclusions);
+        displayedRule = rule;
+        refreshRows = false;
     }
 
     private void DrawItemBrowser()
@@ -1016,15 +1033,24 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         if (next != search)
         {
             search = next;
+            RebuildTree();
             browserScroll = Vector2.zero;
         }
         GUI.enabled = !string.IsNullOrEmpty(search);
         if (GUILayout.Button("×", GUILayout.Width(38)))
+        {
             search = "";
+            browserScroll = Vector2.zero;
+            RebuildTree();
+        }
         GUI.enabled = true;
         GUILayout.EndHorizontal();
 
-        int matches = FilteredItems().Count();
+        browserVendor = SelectedVendor;
+        var rule = browserVendor == null ? null : VendorStockStore.Find(SelectedPack, browserVendor.Id);
+        RefreshRows(rule);
+
+        int matches = matchCount;
         GUILayout.Label(
             $"{matches} matching item{(matches == 1 ? "" : "s")}. " +
             "Choose Fixed or Exclude Auto for the selected vendor.");
@@ -1038,16 +1064,15 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
     private void DrawSourceBranch(string label, bool isCustom)
     {
-        ItemBrowserEntry[] items = FilteredItems()
-            .Where(item => item.IsCustom == isCustom)
-            .ToArray();
-        if (items.Length == 0)
+        int count = isCustom ? matchCount - baseCount : baseCount;
+
+        if (count == 0)
             return;
 
         bool forcedOpen = !string.IsNullOrWhiteSpace(search);
         bool expanded = forcedOpen || expandedSources.Contains(label);
         if (GUILayout.Button(
-                $"{(expanded ? "▼" : "▶")} {label} ({items.Length})"))
+                $"{(expanded ? "▼" : "▶")} {label} ({count})"))
         {
             if (!expandedSources.Add(label))
                 expandedSources.Remove(label);
@@ -1059,19 +1084,14 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         {
             DrawCategoryBranches(
                 label,
-                items,
+                baseCategories,
                 forcedOpen,
                 categoryIndent: 18f,
                 itemIndent: 38f);
             return;
         }
 
-        foreach (IGrouping<string, ItemBrowserEntry> pack in items
-                     .GroupBy(item => string.IsNullOrWhiteSpace(item.PackId)
-                         ? "Unknown pack"
-                         : item.PackId)
-                     .OrderBy(group => group.Key,
-                         StringComparer.OrdinalIgnoreCase))
+        foreach (var pack in customPacks)
         {
             string packKey = label + "|pack|" + pack.Key;
             bool packOpen = forcedOpen || expandedPacks.Contains(packKey);
@@ -1079,7 +1099,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             GUILayout.Space(18f);
             if (GUILayout.Button(
                     $"{(packOpen ? "▼" : "▶")} {pack.Key} " +
-                    $"({pack.Count()})"))
+                    $"({pack.Items.Length})"))
             {
                 if (!expandedPacks.Add(packKey))
                     expandedPacks.Remove(packKey);
@@ -1090,7 +1110,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
             DrawCategoryBranches(
                 packKey,
-                pack,
+                pack.Categories,
                 forcedOpen,
                 categoryIndent: 36f,
                 itemIndent: 56f);
@@ -1099,14 +1119,12 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
     private void DrawCategoryBranches(
         string parentKey,
-        IEnumerable<ItemBrowserEntry> items,
+        BrowserGroup[] groups,
         bool forcedOpen,
         float categoryIndent,
         float itemIndent)
     {
-        foreach (IGrouping<string, ItemBrowserEntry> category in items
-                     .GroupBy(item => item.Category)
-                     .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase))
+        foreach (var category in groups)
         {
             string key = parentKey + "|category|" + category.Key;
             bool categoryOpen =
@@ -1115,7 +1133,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             GUILayout.Space(categoryIndent);
             if (GUILayout.Button(
                     $"{(categoryOpen ? "▼" : "▶")} {category.Key} " +
-                    $"({category.Count()})"))
+                    $"({category.Items.Length})"))
             {
                 if (!expandedCategories.Add(key))
                     expandedCategories.Remove(key);
@@ -1124,9 +1142,7 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             if (!categoryOpen)
                 continue;
 
-            foreach (ItemBrowserEntry item in category.OrderBy(
-                         value => value.Name,
-                         StringComparer.OrdinalIgnoreCase))
+            foreach (ItemBrowserEntry item in category.Items)
                 DrawBrowserItem(item, itemIndent);
         }
     }
@@ -1138,21 +1154,10 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         GUILayout.Label(item.Name, GUILayout.MinWidth(260));
         GUILayout.Label($"{item.Value}g", GUILayout.Width(60));
 
-        VendorDescriptor? vendor = SelectedVendor;
-        bool alreadyAdded =
-            vendor != null &&
-            VendorStockStore.Find(SelectedPack, vendor.Id)?.items.Any(entry =>
-                entry.itemName.Equals(
-                    item.Name,
-                    StringComparison.OrdinalIgnoreCase)) == true;
-        bool alreadyExcluded =
-            vendor != null &&
-            VendorStockStore.Find(
-                SelectedPack,
-                vendor.Id)?.automaticStockExclusions.Any(itemName =>
-                itemName.Equals(
-                    item.Name,
-                    StringComparison.OrdinalIgnoreCase)) == true;
+        VendorDescriptor? vendor = browserVendor;
+        bool alreadyAdded = fixedNames.Contains(item.Name);
+        bool alreadyExcluded = excludedNames.Contains(item.Name);
+
         GUI.enabled = vendor != null && !alreadyAdded;
         if (GUILayout.Button(
                 alreadyAdded ? "Fixed" : "Add Fixed",
@@ -1166,6 +1171,31 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         GUI.enabled = true;
         GUILayout.EndHorizontal();
     }
+
+    private void RebuildTree()
+    {
+        var matches = FilteredItems().ToArray();
+        matchCount = matches.Length;
+        var native = matches.Where(item => !item.IsCustom).ToArray();
+        baseCount = native.Length;
+        baseCategories = GroupCategories(native);
+        customPacks = matches.Where(item => item.IsCustom)
+            .GroupBy(item => item.PackId.Length == 0 ? "Unknown pack" : item.PackId,
+                StringComparer.OrdinalIgnoreCase)
+            .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new BrowserGroup
+            {
+                Key = group.Key,
+                Items = group.ToArray(),
+                Categories = GroupCategories(group)
+            }).ToArray();
+    }
+
+    private static BrowserGroup[] GroupCategories(IEnumerable<ItemBrowserEntry> source) =>
+        source.GroupBy(item => item.Category)
+            .OrderBy(group => group.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new BrowserGroup { Key = group.Key, Items = group.ToArray() })
+            .ToArray();
 
     private IEnumerable<ItemBrowserEntry> FilteredItems()
     {
@@ -1249,10 +1279,14 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
     private void RefreshVendors(bool report)
     {
+        if (libraryCount != ItemLibrary.Items.Count)
+            RefreshItems();
         string previous = selectedVendorId;
         List<VendorDescriptor> discovered = VendorCatalog.Discover();
         vendors.Clear();
         vendors.AddRange(discovered);
+        baseVendors = vendors.Where(vendor => !vendor.IsCustom).ToArray();
+        customVendors = vendors.Where(vendor => vendor.IsCustom).ToArray();
         if (vendors.Any(vendor =>
                 vendor.Id.Equals(
                     previous,
@@ -1273,10 +1307,9 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
     private void RefreshItems()
     {
         browserItems.Clear();
-        foreach (Item item in ItemLibrary.Items
-                     .Where(value => value != null)
-                     .OrderBy(value => value.itemCategory)
-                     .ThenBy(value => value.name, StringComparer.OrdinalIgnoreCase))
+        browserByName.Clear();
+        libraryCount = ItemLibrary.Items.Count;
+        foreach (Item item in ItemLibrary.Items)
         {
             if (item == null || string.IsNullOrWhiteSpace(item.name))
                 continue;
@@ -1286,23 +1319,37 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
             VendorStockService.TryGetCustomPackId(
                 item,
                 out string packId);
-            browserItems.Add(new ItemBrowserEntry
+            var entry = new ItemBrowserEntry
             {
                 Name = item.name,
                 Description = item.description ?? "",
                 Category = item.itemCategory.ToString(),
                 PackId = packId,
                 Value = item.value,
-                IsCustom = isCustom
-            });
+                IsCustom = isCustom,
+                SupportsQuality = item.TryGetItemComponent<IQualityItemComponent>(out _)
+            };
+            if (browserByName.TryAdd(entry.Name, entry)) browserItems.Add(entry);
         }
+        browserItems.Sort((a, b) => StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name));
+        sourceChoices = RandomSources.Concat(browserItems
+            .Where(item => item.IsCustom && item.PackId.Length > 0)
+            .Select(item => "Pack:" + item.PackId)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(value => value, StringComparer.OrdinalIgnoreCase)).ToArray();
+        RebuildTree();
     }
 
     private void Reload()
     {
-        VendorStockStore.Load();
+        if (!VendorStockStore.Load())
+        {
+            status = "Reload failed. Previous rules retained: " + VendorStockStore.LoadError;
+            return;
+        }
+        refreshRows = true;
+        deletePackConfirmationId = "";
         EnsureSelectedPack();
-        dirty = false;
         quantityText.Clear();
         randomFieldText.Clear();
         collapsedRandomPools.Clear();
@@ -1317,10 +1364,13 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
         try
         {
             VendorStockStore.Save();
+            quantityText.Clear();
+            randomFieldText.Clear();
+            deletePackConfirmationId = "";
+            refreshRows = true;
             VendorStockService.ApplyAll(
                 "editor save",
                 rollRandomForAllVendors: true);
-            dirty = false;
             RefreshVendors(report: false);
             status =
                 $"Saved {VendorStockStore.Document.packs.Count} stock pack(s) " +
@@ -1336,7 +1386,8 @@ internal sealed class VendorInventoryEditorUI : ModToolBehaviour
 
     private void SetDirty()
     {
-        dirty = true;
+        VendorStockStore.Dirty = true;
+        refreshRows = true;
     }
 
     private void Close()

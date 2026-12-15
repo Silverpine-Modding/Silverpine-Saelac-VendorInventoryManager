@@ -1,6 +1,6 @@
 # Vendor Inventory Manager
 
-Vendor Inventory Manager is a BepInEx plugin for Silverpine 1.7.3. It adds a
+Vendor Inventory Manager 1.4.4 is a BepInEx plugin for Silverpine 1.7.3. It adds a
 Modding Tools editor on both the main menu and in-game Mods tab for assigning
 additional vendor stock to:
 
@@ -68,8 +68,9 @@ Pack deletion requires two clicks: `Delete Pack`, followed by
 `Confirm Delete`. At least one pack is always retained. A disabled pack remains
 fully editable but contributes no stock when rules are applied.
 
-The left panel is polled every two seconds while the editor is open. The
-`Poll Vendors` button performs an immediate refresh.
+The left panel checks the game's live NPC registry every two seconds while the
+editor is open. Item groups and pack choices are cached until the item count
+changes. `Poll Vendors` also refreshes item details and same-count replacements.
 
 The item tree has two top-level branches:
 
@@ -128,9 +129,12 @@ created by that rule, and the minimum quantity is counted for that exact
 quality rather than being satisfied by lower- or higher-quality copies.
 
 Only enabled packs participate. If several enabled packs configure the same
-item for the same vendor, the highest minimum wins. For example, quantities of
+item and quality for the same vendor, the highest minimum wins. For example, quantities of
 two and five produce an effective minimum of five, not seven. This makes packs
-safe to layer without multiplying duplicate stock.
+safe to layer without multiplying duplicate stock. Different qualities have
+separate minima. An exact-quality requirement is reserved before a `Template`
+minimum, and one existing copy can satisfy only one requirement. If an item
+does not support quality, its overrides collapse to the largest Template minimum.
 
 Vendor Inventory Manager applies it:
 
@@ -158,8 +162,10 @@ Silverpine's next native daily restock clears and rebuilds that stock normally.
 
 An exclusion is an exact item display name scoped to one vendor and one pack.
 Enabled packs are combined, so an item excluded by any enabled pack is withheld
-from that vendor's native predicate-based loot selection and removed if the
-native table added it directly by name. Exclusions also remove the item from
+from that vendor's native loot. If exclusions exhaust a native category, the
+game can still finish its draw safely; the excluded result is discarded before
+it enters inventory. This also catches items added directly by name without
+deleting unrelated stock from the live inventory. Exclusions also remove the item from
 Vendor Inventory Manager random-pool candidates.
 
 Fixed entries are explicit overrides: a fixed entry can still add an item that
@@ -209,8 +215,10 @@ Available filters are:
 - `nameContains` and `nameExcludes`: optional case-insensitive substrings.
 - `minValue` and `maxValue`: optional inclusive gold-value bounds.
 - `chancePercent`: chance from 0 through 100 for the pool to run.
-- `allowDuplicates`: allows repeated selection of the same item name when
-  filling the target.
+- `allowDuplicates`: permits repeated selections when filling the target.
+  Pools with this option off pick together from names not already in inventory
+  or requested by fixed stock. Overlapping pools can swap picks to satisfy
+  narrower filters. Pools allowing duplicates then draw independently.
 
 Random pools never select names excluded from automatic stock. A pool with no
 matching registered items is skipped and reported in the BepInEx log.
@@ -291,8 +299,12 @@ Item names are used because Silverpine's `ItemLibrary` requires unique display
 names and returns deep clones by name. Missing items are skipped and reported
 once in the BepInEx log.
 
-The editor writes the JSON atomically through a temporary file. `Reload`
-discards unsaved in-memory changes and rereads the file.
+Gameplay uses the last successfully loaded or saved rules. Closing the editor
+keeps unsaved drafts in memory for the session; it does not apply them. The
+editor writes JSON through a temporary file and atomically replaces the old
+file. A successful `Reload` discards drafts. A failed reload preserves the
+last working rules and blocks saving over unreadable or newer-format data:
+repair or restore the file and select `Reload` before saving.
 
 ## Compatibility and safety
 

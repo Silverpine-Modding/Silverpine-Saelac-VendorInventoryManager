@@ -65,7 +65,7 @@ public static class StockAllocationTests
                 Enumerable.Range(0, 3).Select(item =>
                     (mask & (1 << (rule * 3 + item))) != 0).ToArray()).ToArray();
             int[] actual = StockAllocation.Allocate(new[] { 1, 1, 1 }, eligible);
-            int[] best = null;
+            int[] best = Array.Empty<int>();
             for (int assignment = 0; assignment < 64; assignment++)
             {
                 int[] counts = new int[3];
@@ -81,7 +81,7 @@ public static class StockAllocationTests
                         break;
                     }
                 }
-                if (valid && (best == null || IsBetter(counts, best)))
+                if (valid && (best.Length == 0 || IsBetter(counts, best)))
                     best = counts;
             }
             if (!actual.SequenceEqual(best))
